@@ -634,8 +634,8 @@ body.sd-webui-sm-modal-open {
 .sd-webui-sm-entry .sd-webui-sm-entry-gear {
     position: absolute;
     z-index: 6;
-    bottom: 1px;
-    left: 1px;
+    top: 1px;
+    right: 1px;
     width: 16px;
     height: 16px;
     display: inline-flex;
@@ -646,17 +646,21 @@ body.sd-webui-sm-modal-open {
     line-height: 1;
     border-radius: 3px;
     text-shadow: 0 1px 2px #000a;
-    background: #0004;
+    background: #0003;
+    opacity: 0.45;
+    transition: opacity .15s, background .15s;
     cursor: pointer;
     user-select: none;
 }
 
 .sd-webui-sm-entry .sd-webui-sm-entry-gear:hover {
     background: #0008;
+    opacity: 1;
 }
 
 .sd-webui-sm-entry .sd-webui-sm-entry-gear:focus-visible {
     outline: 1px solid var(--primary-300);
+    opacity: 1;
 }
 
 .sd-webui-sm-entry-gear-menu {
@@ -685,6 +689,77 @@ body.sd-webui-sm-modal-open {
 .sd-webui-sm-entry-gear-menu .sd-webui-sm-entry-gear-menu-action:hover {
     background: var(--background-fill-secondary);
 }
+
+/* --- Gallery thumbnail picker --- */
+.sd-webui-sm-gallery-picker-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, .6);
+    z-index: 2147483002;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.sd-webui-sm-gallery-picker {
+    background: var(--body-background-fill);
+    border: 1px solid var(--border-color-primary);
+    border-radius: 8px;
+    padding: 16px;
+    max-width: 80vw;
+    max-height: 80vh;
+    overflow: auto;
+    box-shadow: 0 8px 28px #000a;
+}
+
+.sd-webui-sm-gallery-picker-title {
+    margin: 0 0 12px 0;
+    font-size: 1em;
+    font-weight: 600;
+    color: var(--body-text-color);
+}
+
+.sd-webui-sm-gallery-picker-close {
+    float: right;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    line-height: 1;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 4px;
+    background: var(--button-secondary-background-fill);
+    color: var(--button-secondary-text-color);
+    cursor: pointer;
+}
+
+.sd-webui-sm-gallery-picker-close:hover {
+    background: var(--button-secondary-background-fill-hover);
+}
+
+.sd-webui-sm-gallery-picker-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 8px;
+}
+
+.sd-webui-sm-gallery-picker-tile {
+    width: 120px;
+    height: 120px;
+    padding: 0;
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    background-color: var(--button-secondary-border-color);
+    border: 1px solid var(--border-color-primary);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.sd-webui-sm-gallery-picker-tile:hover {
+    border-color: #e67e22;
+    box-shadow: 0 0 0 1px #e67e22;
+}
+
 
 /* --- Entry header / toolbar --- */
 .sd-webui-sm-entry-header {
