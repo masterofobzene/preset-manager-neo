@@ -9,7 +9,7 @@
                 setTimeout(function () { c.set(t, n, o); }, 50); }, delete: function (e, t) { s ? s.transaction("s", "readwrite").objectStore("s").delete(e).onsuccess = function (e) { t && t(); } : setTimeout(function () { c.delete(e, t); }, 50); }, list: function (t) { s ? s.transaction("s").objectStore("s").getAllKeys().onsuccess = function (e) { e = e.target.result || null; t(e); } : setTimeout(function () { c.list(t); }, 50); }, getAll: function (t) { s ? s.transaction("s").objectStore("s").getAll().onsuccess = function (e) { e = e.target.result || null; t(e); } : setTimeout(function () { c.getAll(t); }, 50); }, clear: function (t) { s ? s.transaction("s", "readwrite").objectStore("s").clear().onsuccess = function (e) { t && t(); } : setTimeout(function () { c.clear(t); }, 50); } }).get, set: c.set, delete: c.delete, list: c.list, getAll: c.getAll, clear: c.clear }, sm.ldb = t, "undefined" != typeof module && (module.exports = t)) : console.error("indexDB not supported"); }();
 
     const app = gradioApp();
-	const SM_VERSION = '1.0.0';
+	const SM_VERSION = '1.1.0';
     const looselyEqualUIValues = new Set([null, undefined, "", "None"]);
     const entriesPerPage = 25;
     const modalEntriesPerPage = 100;
@@ -28,6 +28,8 @@
     let updateEntriesDebounceHandle = null;
     let updateStorageDebounceHandle = null;
     let autoSaveTimerHandle = null;
+	let saveQueue = Promise.resolve();
+    let pendingSavePayload = null;
 
     sm.lastHeadImage = null;
     sm.quickMenuSelectedStateKey = null;
@@ -536,20 +538,10 @@
             if (!Array.isArray(data?.groups) || data.groups.length === 0) return false;
             if (f.types.indexOf(data.type) === -1) return false;
             if (f.query == '') return true;
-            const queries = f.query.toLowerCase().split(/, */);
-            const quickSettings = (data.quickSettings && typeof data.quickSettings === 'object') ? data.quickSettings : {};
-            const checkpointName = `${quickSettings['Stable Diffusion checkpoint'] ?? quickSettings['sd_model_checkpoint'] ?? ''}`.toLowerCase();
-            const prompt = `${data.generationSettings?.prompt ?? ''}`.toLowerCase();
-            const negativePrompt = `${data.generationSettings?.negativePrompt ?? ''}`.toLowerCase();
+            const queries = f.query.toLowerCase().split(/\s*,\s*/).filter(q => q.length > 0);
+            if (queries.length == 0) return true;
             const name = `${data.name ?? ''}`.toLowerCase();
-            const searchText = sm.collectSearchableEntryText(data);
-            return queries.every(q =>
-                checkpointName.indexOf(q) > -1 ||
-                prompt.indexOf(q) > -1 ||
-                negativePrompt.indexOf(q) > -1 ||
-                name.indexOf(q) > -1 ||
-                searchText.indexOf(q) > -1
-            );
+            return queries.every(q => name.indexOf(q) > -1);
         }
     };
     sm.loadPreferences();
@@ -756,7 +748,7 @@
                 const currentState = await sm.getCurrentState(generationType);
                 currentState.name = entered.trim() || defaultName;
                 const savedUiPreviewPath = sm.getSavedUiPreviewImagePath();
-                if (savedUiPreviewPath) currentState.preview = savedUiPreviewPath;
+                if (!currentState.preview && savedUiPreviewPath) currentState.preview = savedUiPreviewPath;
                 sm.saveState(currentState, 'favourites');
                 showQuickSettingSaveButtonResult(true);
                 sm.updateEntries();
@@ -1276,6 +1268,15 @@
         const entryGearMenu = sm.createElementWithClassList('div', 'sd-webui-sm-entry-gear-menu');
         const changePreviewAction = sm.createElementWithInnerTextAndClassList('button', 'Change Preview...', 'sd-webui-sm-entry-gear-menu-action');
         entryGearMenu.appendChild(changePreviewAction);
+        const chooseGalleryAction = sm.createElementWithInnerTextAndClassList('button', 'Choose from Generated...', 'sd-webui-sm-entry-gear-menu-action');
+        entryGearMenu.appendChild(chooseGalleryAction);
+        chooseGalleryAction.addEventListener('click', () => {
+            if (!activeGearMenuEntry || !activeGearMenuEntry.data) { closeEntryGearMenu(); return; }
+            const stateKey = `${activeGearMenuEntry.data.createdAt ?? ''}`;
+            if (!sm.memoryStorage.entries.data[stateKey]) { closeEntryGearMenu(); return; }
+            closeEntryGearMenu();
+            sm.showGalleryPreviewPicker(stateKey);
+        });
         entryContainer.appendChild(entryGearMenu);
         let activeGearMenuEntry = null;
         let pendingPreviewStateKey = '';
@@ -1841,6 +1842,13 @@
             const nested = element.querySelector?.('textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]');
             return resolveValue(nested);
         }
+        if (/controlnet/i.test(entry.path || '')) {
+            const live = resolveValue(entry.element);
+            if (live !== undefined) return live;
+            const liveNested = resolveValue(entry.element?.querySelector?.(
+                'textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]'));
+            if (liveNested !== undefined) return liveNested;
+        }
         const componentValue = entry.component?.props?.value;
         if (componentValue !== undefined) return componentValue;
         const instanceContextValue = entry.component?.instance?.$$?.ctx?.[0];
@@ -1967,6 +1975,7 @@
         return sm.api.get("savelocation")
             .then(response => {
                 if (!sm.utils.isValidResponse(response, 'location')) return Promise.reject(response);
+                sm.cachedSaveLocation = response.location;
                 if (response.location == 'File') return sm.getFileStorage();
                 return sm.getLocalStorage();
             })
@@ -2003,24 +2012,56 @@
             clearTimeout(updateStorageDebounceHandle);
             updateStorageDebounceHandle = null;
         }
-        return sm.api.get("savelocation")
-            .then(response => {
-                if (!sm.utils.isValidResponse(response, 'location')) return Promise.reject(response);
-                return response.location == 'File' ? sm.updateFileStorage() : sm.updateLocalStorage();
-            })
-            .catch(e => sm.utils.logResponseError("[State Manager] Updating storage failed with error", e));
-    };
-    sm.updateLocalStorage = async function () {
-        const compressedData = await sm.getCompressedMemoryStorage();
-        sm.ldb.set('sd-webui-state-manager-data', compressedData);
-    };
-    sm.updateFileStorage = async function () {
         const payload = JSON.stringify({
             defaults: sm.memoryStorage.savedDefaults,
             favouritesOrder: sm.memoryStorage.favouritesOrder,
             entries: sm.memoryStorage.entries.data
         });
-        return sm.api.post("save", { contents: payload })
+        pendingSavePayload = payload;
+        saveQueue = saveQueue.then(async () => {
+            try {
+                let location = sm.cachedSaveLocation;
+                if (!location) {
+                    const response = await sm.api.get("savelocation");
+                    if (!sm.utils.isValidResponse(response, 'location')) return;
+                    location = response.location;
+                    sm.cachedSaveLocation = location;
+                }
+                if (location == 'File') await sm.updateFileStorage(payload);
+                else await sm.updateLocalStorage(payload);
+                if (pendingSavePayload === payload) pendingSavePayload = null;
+            } catch (e) {
+                sm.utils.logResponseError("[State Manager] Updating storage failed with error", e);
+            }
+        });
+        return saveQueue;
+    };
+
+    window.addEventListener('beforeunload', () => {
+        if (!pendingSavePayload) return;
+        if (sm.cachedSaveLocation && sm.cachedSaveLocation != 'File') return;
+        try {
+            const blob = new Blob([JSON.stringify({ contents: pendingSavePayload })], { type: 'application/json' });
+            navigator.sendBeacon(`${gradio_config.root}/statemanager/save`, blob);
+            pendingSavePayload = null;
+        } catch (e) { /* ignore */ }
+    });
+    sm.updateLocalStorage = async function (payload) {
+        const data = payload ?? await sm.getCompressedMemoryStorage();
+        if (payload) {
+            const compressedData = await sm.utils.compress(payload);
+            sm.ldb.set('sd-webui-state-manager-data', compressedData);
+            return;
+        }
+        sm.ldb.set('sd-webui-state-manager-data', data);
+    };
+    sm.updateFileStorage = async function (payload) {
+        const contents = payload ?? JSON.stringify({
+            defaults: sm.memoryStorage.savedDefaults,
+            favouritesOrder: sm.memoryStorage.favouritesOrder,
+            entries: sm.memoryStorage.entries.data
+        });
+        return sm.api.post("save", { contents })
             .catch(e => sm.utils.logResponseError("[State Manager] Saving to file storage failed with error", e));
     };
     sm.getCompressedMemoryStorage = async function () {
@@ -2204,6 +2245,49 @@
             fileReader.onerror = () => resolve(null);
             fileReader.readAsDataURL(file);
         });
+    };
+	sm.showGalleryPreviewPicker = function (stateKey) {
+        const images = [];
+        for (const tabId of ['tab_txt2img', 'tab_img2img']) {
+            const container = app.getElementById(tabId);
+            if (!container) continue;
+            for (const img of container.querySelectorAll('div[id$="_results"] .thumbnail-item > img')) {
+                if (img.src && images.indexOf(img.src) == -1) images.push(img.src);
+            }
+        }
+        if (images.length == 0) { alert('No generated images available. Generate an image first.'); return; }
+
+        const overlay = sm.createElementWithClassList('div', 'sd-webui-sm-gallery-picker-overlay');
+        const modal = sm.createElementWithClassList('div', 'sd-webui-sm-gallery-picker');
+        const title = sm.createElementWithInnerTextAndClassList('h3', 'Choose a Thumbnail', 'sd-webui-sm-gallery-picker-title');
+        const closeButton = sm.createElementWithInnerTextAndClassList('button', '✖', 'sd-webui-sm-gallery-picker-close');
+        const grid = sm.createElementWithClassList('div', 'sd-webui-sm-gallery-picker-grid');
+        const cleanup = () => overlay.remove();
+        closeButton.addEventListener('click', cleanup);
+        overlay.addEventListener('click', (event) => { if (event.target === overlay) cleanup(); });
+
+        for (const src of images) {
+            const tile = document.createElement('button');
+            tile.type = 'button';
+            tile.classList.add('sd-webui-sm-gallery-picker-tile');
+            tile.style.backgroundImage = `url("${src}")`;
+            tile.addEventListener('click', async () => {
+                const previewData = await sm.createPreviewImageDataFromSource(src);
+                const target = sm.memoryStorage.entries.data[stateKey];
+                if (!previewData || !target) { cleanup(); return; }
+                target.preview = previewData;
+                sm.updateStorage();
+                sm.queueEntriesUpdate(0);
+                cleanup();
+            });
+            grid.appendChild(tile);
+        }
+
+        modal.appendChild(closeButton);
+        modal.appendChild(title);
+        modal.appendChild(grid);
+        overlay.appendChild(modal);
+        document.body.appendChild(overlay);
     };
     sm.createElementWithClassList = function (tagName, ...classes) {
         const element = document.createElement(tagName);
