@@ -3,6 +3,7 @@
 # 🔸 Preset Manager Neo 🔸
 A fork of [sd-webui-state-manager-neo](https://github.com/eduardoabreu81/sd-webui-state-manager-neo)
 
+For Forge Neo =< 2.31 
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
