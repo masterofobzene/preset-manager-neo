@@ -9,7 +9,7 @@
                 setTimeout(function () { c.set(t, n, o); }, 50); }, delete: function (e, t) { s ? s.transaction("s", "readwrite").objectStore("s").delete(e).onsuccess = function (e) { t && t(); } : setTimeout(function () { c.delete(e, t); }, 50); }, list: function (t) { s ? s.transaction("s").objectStore("s").getAllKeys().onsuccess = function (e) { e = e.target.result || null; t(e); } : setTimeout(function () { c.list(t); }, 50); }, getAll: function (t) { s ? s.transaction("s").objectStore("s").getAll().onsuccess = function (e) { e = e.target.result || null; t(e); } : setTimeout(function () { c.getAll(t); }, 50); }, clear: function (t) { s ? s.transaction("s", "readwrite").objectStore("s").clear().onsuccess = function (e) { t && t(); } : setTimeout(function () { c.clear(t); }, 50); } }).get, set: c.set, delete: c.delete, list: c.list, getAll: c.getAll, clear: c.clear }, sm.ldb = t, "undefined" != typeof module && (module.exports = t)) : console.error("indexDB not supported"); }();
 
     const app = gradioApp();
-	const SM_VERSION = '1.1.0';
+	const SM_VERSION = '1.1.1';
     const looselyEqualUIValues = new Set([null, undefined, "", "None"]);
     const entriesPerPage = 25;
     const modalEntriesPerPage = 100;
@@ -598,26 +598,30 @@
     };
     sm.autoSaveActiveConfig = async function () {
 		try {
+			if (sm.storageLoadFailed || !sm.storageReady) return;
 			const generationType = sm.utils.getCurrentGenerationTypeFromUI();
 			if (generationType == null) return;
 
-			// Delete any existing autosave profile
+			// Build the new snapshot first: if this throws, the previous autosave must survive
+			const fresh = await sm.getCurrentState(generationType);
+			const now = new Date();
+			const pad = (n) => `${n}`.padStart(2, '0');
+			const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+			fresh.name = `Autosaved ${stamp}`;
+			fresh.autosave = true;
+			fresh.groups = ['favourites'];
+
+			// Delete the previous autosave profile(s) (flagged ones, or legacy ones that still match the generated name pattern)
+			const autosavePattern = /^Autosaved \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 			for (const key of Object.keys(sm.memoryStorage.entries.data)) {
 				const state = sm.memoryStorage.entries.data[key];
-				if (`${state?.name ?? ''}`.startsWith('Autosaved ')) {
+				if (state?.autosave === true || autosavePattern.test(`${state?.name ?? ''}`)) {
 					sm.removeFavouritesOrderKey?.(`${key}`);
 					delete sm.memoryStorage.entries.data[key];
 				}
 			}
 			sm.memoryStorage.entries.updateKeys();
 
-			// Create the new autosave profile
-			const fresh = await sm.getCurrentState(generationType);
-			const now = new Date();
-			const pad = (n) => `${n}`.padStart(2, '0');
-			const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-			fresh.name = `Autosaved ${stamp}`;
-			fresh.groups = ['favourites'];
 			fresh.createdAt = Date.now();
 			while (sm.memoryStorage.entries.data.hasOwnProperty(`${fresh.createdAt}`)) {
 				fresh.createdAt++;
@@ -631,6 +635,9 @@
 			sm.memoryStorage.entries.data[fresh.createdAt] = fresh;
 			sm.memoryStorage.entries.updateKeys();
 			sm.appendFavouritesOrderKey?.(`${fresh.createdAt}`);
+
+			// The selected card may have been the old autosave: drop the stale selection
+			sm.clearSelection?.(false);
 
 			await sm.updateStorage();
 			sm.updateEntries();
@@ -718,7 +725,10 @@
 
     sm.injectUI = function () {
         // @ts-ignore
-        const svelteClassFromSelector = selector => Array.from(Array.from(app.querySelectorAll(selector)).find(el => Array.from(el.classList).flat().find(cls => cls.startsWith('svelte-'))).classList).find(cls => cls.startsWith('svelte-'));
+        const svelteClassFromSelector = selector => {
+            const match = Array.from(app.querySelectorAll(selector)).find(el => Array.from(el.classList).some(cls => cls.startsWith('svelte-')));
+            return (match ? Array.from(match.classList).find(cls => cls.startsWith('svelte-')) : null) || 'sd-webui-sm-no-svelte-class';
+        };
         sm.svelteClasses = {
             button: svelteClassFromSelector('.lg.secondary.gradio-button.tool'),
             tab: svelteClassFromSelector('#tabs'),
@@ -887,7 +897,9 @@
         sm.maxPageNumberLabel = sm.createElementWithInnerTextAndClassList('span', 'of 1');
         textNavigation.appendChild(sm.maxPageNumberLabel);
         const handlePageInput = () => {
-            sm.goToPage(Math.min(Math.max(sm.pageNumberInput.value.replaceAll(/[^\d]/g, '') - 1, sm.pageNumberInput.min), sm.pageNumberInput.max) || 0);
+            const requestedPage = Number.parseInt(`${sm.pageNumberInput.value}`.replaceAll(/[^\d]/g, ''), 10) - 1;
+            const lastPage = Math.max((Number.parseInt(sm.pageNumberInput.max, 10) || 1) - 1, 0);
+            sm.goToPage(Math.min(Math.max(Number.isNaN(requestedPage) ? 0 : requestedPage, 0), lastPage));
         };
         sm.pageNumberInput.addEventListener('change', handlePageInput);
         sm.pageNumberInput.addEventListener('blur', handlePageInput);
@@ -1589,8 +1601,8 @@
                 pageButton.style.display = 'none';
             }
         }
-        sm.pageButtonNavigation.childNodes[7].addEventListener('click', () => sm.goToPage(Math.min(sm.currentPage + 1, numPages)), { signal: entryEventListenerAbortController.signal });
-        sm.pageButtonNavigation.childNodes[8].addEventListener('click', () => sm.goToPage(numPages), { signal: entryEventListenerAbortController.signal });
+        sm.pageButtonNavigation.childNodes[7].addEventListener('click', () => sm.goToPage(Math.min(sm.currentPage + 1, numPages - 1)), { signal: entryEventListenerAbortController.signal });
+        sm.pageButtonNavigation.childNodes[8].addEventListener('click', () => sm.goToPage(numPages - 1), { signal: entryEventListenerAbortController.signal });
 
         const dataPageOffset = sm.currentPage * currentEntriesPerPage;
         const numEntries = Math.min(currentEntriesPerPage, filteredKeys.length - dataPageOffset);
@@ -1708,16 +1720,101 @@
         sm.inspector.appendChild(metaContainer);
     };
 
-    sm.applyComponentSettings = function (settings) {
-        for (let componentPath of Object.keys(settings)) {
-            const settingPathInfo = sm.utils.getSettingPathInfo(componentPath);
+    sm.getComponentEntryForPath = function (componentPath) {
+        const settingPathInfo = sm.utils.getSettingPathInfo(`${componentPath ?? ''}`);
+        const resolvedBasePath = sm.resolveComponentPath(settingPathInfo.basePath);
+        const componentData = sm.componentMap[resolvedBasePath];
+        if (!componentData) return null;
+        return componentData.entries[settingPathInfo.index] || null;
+    };
+    sm.applyOneComponentSetting = function (componentPath, value) {
+        // One broken/unmounted component must never abort the restore of everything that comes after it
+        try {
+            const settingPathInfo = sm.utils.getSettingPathInfo(`${componentPath}`);
             const resolvedBasePath = sm.resolveComponentPath(settingPathInfo.basePath);
             const componentData = sm.componentMap[resolvedBasePath];
             if (!componentData) {
                 console.warn(`[State Manager] Could not apply component path ${settingPathInfo.basePath}`);
-                continue;
+                return false;
             }
-            sm.setMappedComponentEntryValue(componentData.entries[settingPathInfo.index], settings[componentPath]);
+            const entry = componentData.entries[settingPathInfo.index];
+            if (!entry) {
+                console.warn(`[State Manager] No component entry #${settingPathInfo.index} for ${settingPathInfo.basePath}`);
+                return false;
+            }
+            return sm.setMappedComponentEntryValue(entry, value) !== false;
+        } catch (e) {
+            console.warn(`[State Manager] Failed to apply ${componentPath}`, e);
+            return false;
+        }
+    };
+    sm.applyComponentSettings = function (settings) {
+        const failed = [];
+        for (const componentPath of Object.keys(settings)) {
+            if (!sm.applyOneComponentSetting(componentPath, settings[componentPath])) failed.push(componentPath);
+        }
+        return failed;
+    };
+    sm.waitForUiToSettle = function ({ minWaitMs = 300, quietMs = 400, timeoutMs = 3000 } = {}) {
+        // Resolves once the page stopped mutating for quietMs (Gradio finished handling the change events we just fired)
+        return new Promise((resolve) => {
+            const start = performance.now();
+            let lastMutation = start;
+            const observer = new MutationObserver(() => { lastMutation = performance.now(); });
+            observer.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+            const tick = () => {
+                const now = performance.now();
+                if ((now - start >= minWaitMs && now - lastMutation >= quietMs) || now - start >= timeoutMs) {
+                    observer.disconnect();
+                    resolve();
+                    return;
+                }
+                setTimeout(tick, 50);
+            };
+            setTimeout(tick, 50);
+        });
+    };
+    sm.getControlNetRole = function (componentPath, entry) {
+        // Order in which ControlNet widgets must be restored: each of the first three resets/rebuilds the next ones
+        // (control type -> preprocessor -> model -> everything else, since sliders get reset by the preprocessor change)
+        const label = sm.getSettingLabelFromPath(componentPath).toLowerCase();
+        const elemId = `${entry?.elemId ?? ''}`.toLowerCase();
+        if (/control\s*type/.test(label) || /type_filter|control_type/.test(elemId)) return 0;
+        if (label == 'preprocessor' || label == 'module' || /(preprocessor_dropdown|_module)$/.test(elemId)) return 1;
+        if (label == 'model' || /model_dropdown$/.test(elemId)) return 2;
+        return 3;
+    };
+    sm.applyControlNetSettings = async function (controlNetSettings) {
+        const entries = Object.entries(controlNetSettings);
+        if (entries.length == 0) return;
+        const byRole = (items) => {
+            const tiers = [[], [], [], []];
+            for (const [componentPath, value] of items) {
+                tiers[sm.getControlNetRole(componentPath, sm.getComponentEntryForPath(componentPath))].push([componentPath, value]);
+            }
+            return tiers;
+        };
+        const applyTiers = async (tiers) => {
+            for (const tier of tiers) {
+                if (tier.length == 0) continue;
+                for (const [componentPath, value] of tier) sm.applyOneComponentSetting(componentPath, value);
+                await sm.waitForUiToSettle();
+            }
+        };
+        await sm.waitForUiToSettle({ minWaitMs: 100 });
+        await applyTiers(byRole(entries));
+        // Verification: the server may still have overwritten some widgets after our write, re-apply what did not stick
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const mismatched = entries.filter(([componentPath, value]) => {
+                const entry = sm.getComponentEntryForPath(componentPath);
+                if (!entry) return false;
+                const current = sm.getMappedComponentEntryValue(entry);
+                if (current === undefined) return false; // not mounted/readable, nothing to compare with
+                return !sm.utils.areLooselyEqualValue(value, current);
+            });
+            if (mismatched.length == 0) return;
+            console.info(`[State Manager] Re-applying ${mismatched.length} ControlNet setting(s) that did not stick (attempt ${attempt + 1})`);
+            await applyTiers(byRole(mismatched));
         }
     };
     sm.getGalleryPreviews = function () {
@@ -1819,51 +1916,91 @@
         }
         return null;
     };
+    sm.componentInputSelector = 'textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]';
+    sm.getComponentEntryElement = function (entry) {
+        // Gradio re-creates DOM nodes when components are hidden/shown or re-rendered, so a node captured at
+        // startup can be detached by the time a profile is applied. Always look the live node up again.
+        if (!entry) return null;
+        const elemId = entry.elemId || entry.component?.props?.elem_id || (entry.component ? `component-${entry.component.id}` : null);
+        const fresh = elemId ? app.getElementById(elemId) : null;
+        if (fresh) { entry.element = fresh; return fresh; }
+        return entry.element?.isConnected ? entry.element : null;
+    };
+    sm.readElementValue = function (el) {
+        if (!el) return undefined;
+        if (el instanceof HTMLInputElement) {
+            if (el.type == 'checkbox') return el.checked;
+            if (el.type == 'radio') return el.checked ? el.value : undefined;
+            if (el.type == 'number' || el.type == 'range') {
+                const v = Number(el.value);
+                return Number.isNaN(v) ? el.value : v;
+            }
+            return el.value;
+        }
+        if (el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) return el.value;
+        return undefined;
+    };
+    sm.readNestedElementValue = function (container) {
+        if (!container?.querySelector) return undefined;
+        // Radio groups (ControlNet "Control Type", "Control Mode", "Resize Mode", ...) hold their value in the checked radio
+        if (container.querySelector('input[type="radio"]')) {
+            const checked = container.querySelector('input[type="radio"]:checked');
+            return checked ? checked.value : undefined;
+        }
+        return sm.readElementValue(container.querySelector(sm.componentInputSelector));
+    };
+    sm.setValueViaDom = function (element, value) {
+        // Fallback used when the Svelte instance of a component is not mounted/available
+        if (!element) return false;
+        if (element.querySelector?.('input[type="radio"]')) {
+            const target = Array.from(element.querySelectorAll('input[type="radio"]')).find(r => r.value == `${value}`);
+            if (!target) return false;
+            if (!target.checked) target.click();
+            return true;
+        }
+        const isField = (el) => el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement;
+        const input = isField(element) ? element : element.querySelector?.(sm.componentInputSelector);
+        if (!input) return false;
+        if (input.type == 'checkbox') {
+            if (input.checked != Boolean(value)) input.click();
+            return true;
+        }
+        const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : (input instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, `${value ?? ''}`);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+    };
     sm.getMappedComponentEntryValue = function (entry) {
         if (!entry) return undefined;
-        const resolveValue = (el) => {
-            if (!el) return undefined;
-            if (el instanceof HTMLInputElement) {
-                if (el.type == 'checkbox') return el.checked;
-                if (el.type == 'number' || el.type == 'range') {
-                    const v = Number(el.value);
-                    return Number.isNaN(v) ? el.value : v;
-                }
-                return el.value;
-            }
-            if (el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) return el.value;
-            return undefined;
-        };
         if (entry.source == 'ui-config') {
             const element = sm.findElementBySelectorOrFallback(entry.path);
             if (!element) return undefined;
-            const direct = resolveValue(element);
+            const direct = sm.readElementValue(element);
             if (direct !== undefined) return direct;
-            const nested = element.querySelector?.('textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]');
-            return resolveValue(nested);
+            return sm.readElementValue(element.querySelector?.(sm.componentInputSelector));
         }
-        if (/controlnet/i.test(entry.path || '')) {
-            const live = resolveValue(entry.element);
+        const element = sm.getComponentEntryElement(entry);
+        if (entry.controlnet || /controlnet/i.test(entry.path || '')) {
+            // ControlNet widgets are re-rendered/updated by the server all the time, props.value is not reliable for them
+            const live = sm.readElementValue(element);
             if (live !== undefined) return live;
-            const liveNested = resolveValue(entry.element?.querySelector?.(
-                'textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]'));
+            const liveNested = sm.readNestedElementValue(element);
             if (liveNested !== undefined) return liveNested;
         }
         const componentValue = entry.component?.props?.value;
         if (componentValue !== undefined) return componentValue;
         const instanceContextValue = entry.component?.instance?.$$?.ctx?.[0];
         if (instanceContextValue !== undefined) return instanceContextValue;
-        const element = entry.element;
-        const direct = resolveValue(element);
+        const direct = sm.readElementValue(element);
         if (direct !== undefined) return direct;
-        const nestedInput = element?.querySelector?.('textarea, input[type="text"], input[type="number"], input[type="range"], select, input[type="checkbox"]');
-        return resolveValue(nestedInput);
+        return sm.readNestedElementValue(element);
     };
     sm.setMappedComponentEntryValue = function (entry, value) {
-        if (!entry) return;
+        if (!entry) return false;
         if (entry.source == 'ui-config') {
             let element = sm.findElementBySelectorOrFallback(entry.path);
-            if (!element) { console.warn(`[State Manager] Could not find element for ${entry.path}`); return; }
+            if (!element) { console.warn(`[State Manager] Could not find element for ${entry.path}`); return false; }
             const isWritable = (el) => el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement;
             if (!isWritable(element)) {
                 const nested = element.querySelector?.('input, select, textarea');
@@ -1877,13 +2014,27 @@
             }
             element.dispatchEvent(new Event('input', { bubbles: true }));
             element.dispatchEvent(new Event('change', { bubbles: true }));
-            return;
+            return true;
         }
-        entry.component.props.value = value;
-        entry.component.instance.$set({ value: entry.component.props.value });
-        const e = new Event('change', { bubbles: true });
-        Object.defineProperty(e, 'target', { value: entry.element });
-        entry.element.dispatchEvent(e);
+        const component = entry.component;
+        if (!component) return false;
+        const element = sm.getComponentEntryElement(entry);
+        // Keep the config in sync so a component that is re-mounted later (e.g. a ControlNet slider that is
+        // currently hidden by the selected preprocessor) comes back with the restored value.
+        component.props.value = value;
+        let applied = false;
+        const instance = component.instance;
+        if (instance && typeof instance.$set == 'function') {
+            try { instance.$set({ value: component.props.value }); applied = true; }
+            catch (e) { console.warn(`[State Manager] $set failed for ${entry.path}, falling back to DOM`, e); }
+        }
+        if (!applied && element) applied = sm.setValueViaDom(element, value);
+        if (element) {
+            const e = new Event('change', { bubbles: true });
+            Object.defineProperty(e, 'target', { value: element });
+            element.dispatchEvent(e);
+        }
+        return applied || Boolean(element);
     };
 
     sm.fetchForgeNeoSelectors = async function () {
@@ -1922,13 +2073,16 @@
                     }
                     const component = componentsById.get(componentId);
                     if (!component) continue;
-                    let data = { entries: [{ source: 'gradio', path: basePath, component: component, element: app.getElementById(component.props.elem_id || `component-${component.id}`) }] };
+                    const baseElemId = component.props.elem_id || `component-${component.id}`;
+                    let data = { entries: [{ source: 'gradio', path: basePath, component: component, elemId: baseElemId, element: app.getElementById(baseElemId) }] };
                     if (component.props.elem_id?.indexOf('controlnet_ControlNet-0_') > -1) {
-                        for (let i = 1; i < 3; i++) {
+                        data.entries[0].controlnet = true;
+                        // Units are contiguous (ControlNet-0, -1, -2, ...): pick up as many as the UI really has
+                        for (let i = 1; i < 32; i++) {
                             const unitElemId = component.props.elem_id.replace('ControlNet-0_', `ControlNet-${i}_`);
                             const unitComponent = componentsByElemId.get(unitElemId);
-                            if (!unitComponent) continue;
-                            data.entries.push({ source: 'gradio', path: basePath, component: unitComponent, element: app.getElementById(unitElemId) });
+                            if (!unitComponent) break;
+                            data.entries.push({ source: 'gradio', path: basePath, component: unitComponent, elemId: unitElemId, element: app.getElementById(unitElemId), controlnet: true });
                         }
                     }
                     sm.componentMap[basePath] = data;
@@ -1941,7 +2095,7 @@
                     if (!component || !checkbox || !visibleCheckbox) continue;
                     let data = sm.componentMap[`${accordion.id.split('_')[0]}/${component.label}`];
                     if (!data) {
-                        data = { entries: [{ source: 'gradio', path: `${accordion.id.split('_')[0]}/${component.label}`, component: component, element: checkbox }] };
+                        data = { entries: [{ source: 'gradio', path: `${accordion.id.split('_')[0]}/${component.label}`, component: component, elemId: `${accordion.id}-checkbox`, element: checkbox }] };
                         switch (accordion.id) {
                             case 'txt2img_enable': sm.componentMap['customscript/refiner.py/txt2img/Refiner'] = data; break;
                             case 'img2img_enable': sm.componentMap['customscript/refiner.py/img2img/Refiner'] = data; break;
@@ -1951,7 +2105,7 @@
                 }
                 for (const component of components) {
                     if (!component.props.elem_id?.startsWith('setting_')) continue;
-                    let data = { entries: [{ source: 'gradio', path: component.props.elem_id.substring(8), component: component, element: app.getElementById(component.props.elem_id) }] };
+                    let data = { entries: [{ source: 'gradio', path: component.props.elem_id.substring(8), component: component, elemId: component.props.elem_id, element: app.getElementById(component.props.elem_id) }] };
                     sm.componentMap[component.props.elem_id.substring(8)] = data;
                 }
                 const SAMPLER_ALIASES = {
@@ -1966,7 +2120,7 @@
                     const c = components.find(x => x.props?.elem_id === elemId);
                     if (!c) continue;
                     const alias = SAMPLER_ALIASES[elemId];
-                    sm.componentMap[alias] = { entries: [{ source: 'gradio', path: alias, component: c, element: app.getElementById(elemId) }] };
+                    sm.componentMap[alias] = { entries: [{ source: 'gradio', path: alias, component: c, elemId: elemId, element: app.getElementById(elemId) }] };
                 }
             })
             .catch(e => sm.utils.logResponseError("[State Manager] Getting component IDs failed with error", e));
@@ -1980,7 +2134,11 @@
                 return sm.getLocalStorage();
             })
             .then(sm.processStorageData)
-            .catch(e => sm.utils.logResponseError("[State Manager] Getting storage failed with error", e));
+            .catch(e => {
+                // Do NOT silently continue with an empty profile list: the next save would overwrite the real data
+                sm.storageLoadFailed = true;
+                sm.utils.logResponseError("[State Manager] Getting storage failed with error, saving is disabled to protect existing profiles", e);
+            });
     };
     sm.processStorageData = async function (storedData) {
         if (sm.utils.isEmptyObject(storedData) || storedData == "") return { defaults: {}, favouritesOrder: [], entries: {} };
@@ -2002,12 +2160,19 @@
     sm.getFileStorage = async function () {
         return sm.api.get("filedata")
             .then(response => {
-                if (!sm.utils.isValidResponse(response, 'data')) return Promise.reject(response);
+                if (!sm.utils.isValidResponse(response, 'data') && !(response && response.hasOwnProperty('data'))) return Promise.reject(response);
                 return response.data || { defaults: {}, favouritesOrder: [], entries: {} };
-            })
-            .catch(e => sm.utils.logResponseError("[State Manager] Getting file storage failed with error", e));
+            });
     };
     sm.updateStorage = function () {
+        if (sm.storageLoadFailed) {
+            console.warn("[State Manager] Not saving: the stored profiles could not be read at startup (reload the page once the problem is fixed).");
+            if (!sm.storageLoadWarned) {
+                sm.storageLoadWarned = true;
+                alert("Preset Manager could not read your saved profiles at startup, so nothing will be saved this session to avoid overwriting them. Check the browser console / server log, then reload the page.");
+            }
+            return saveQueue;
+        }
         if (updateStorageDebounceHandle != null) {
             clearTimeout(updateStorageDebounceHandle);
             updateStorageDebounceHandle = null;
@@ -2038,7 +2203,7 @@
     };
 
     window.addEventListener('beforeunload', () => {
-        if (!pendingSavePayload) return;
+        if (!pendingSavePayload || sm.storageLoadFailed) return;
         if (sm.cachedSaveLocation && sm.cachedSaveLocation != 'File') return;
         try {
             const blob = new Blob([JSON.stringify({ contents: pendingSavePayload })], { type: 'application/json' });
@@ -2073,14 +2238,7 @@
     };
     sm.initMemoryStorage = async function (storedData) {
         if (!storedData || typeof storedData !== 'object' || !storedData.hasOwnProperty('defaults')) {
-            sm.memoryStorage = {
-                currentDefault: null,
-                savedDefaults: {},
-                favouritesOrder: [],
-                entries: { data: {}, orderedKeys: [], updateKeys: function () { } }
-            };
-            sm.storageReady = true;
-            return;
+            storedData = { defaults: {}, favouritesOrder: [], entries: {} };
         }
         sm.memoryStorage = {
             currentDefault: null,
@@ -2119,40 +2277,66 @@
                 if (!sm.utils.isValidResponse(response, 'location', 'saveFile')) return Promise.reject(response);
                 const sources = ["this browser's Indexed DB", `the shared ${response.saveFile} file`];
                 if (!confirm(`Warning! You are about to delete ALL entries from ${sources[location == 'Browser\'s Indexed DB' ? 0 : 1]}. This operation can not be undone! Are you sure you wish to continue?`)) return;
-                function ensureMemoryStorageIsSynced() {
-                    if (response.location == location) { sm.initMemoryStorage({}); sm.updateEntries(); }
-                }
+                const emptyPayload = JSON.stringify({ defaults: {}, favouritesOrder: [], entries: {} });
+                const resetMemory = async () => {
+                    if (response.location != location) return;
+                    sm.storageLoadFailed = false;
+                    sm.clearSelection?.(false);
+                    await sm.initMemoryStorage({});
+                    sm.updateEntries();
+                    sm.updateInspector?.();
+                };
                 if (location == 'File') {
-                    sm.updateFileStorage([])
-                        .then(() => { sm.api.post("showmodal", { type: 'info', contents: `${response.saveFile} has been cleared` }); ensureMemoryStorageIsSynced(); })
-                        .catch(e => sm.utils.logResponseError("[State Manager] Clearing File entries failed with error", e));
+                    return sm.api.post("save", { contents: emptyPayload })
+                        .then(async () => { sm.api.post("showmodal", { type: 'info', contents: `${response.saveFile} has been cleared` }); await resetMemory(); });
                 } else {
-                    sm.updateLocalStorage([]);
-                    sm.api.post("showmodal", { type: 'info', contents: "IDB has been cleared" });
-                    ensureMemoryStorageIsSynced();
+                    return sm.updateLocalStorage(emptyPayload)
+                        .then(async () => { sm.api.post("showmodal", { type: 'info', contents: "IDB has been cleared" }); await resetMemory(); });
                 }
             })
-            .catch(e => sm.utils.logResponseError("[State Manager] Getting save file name failed with error", e));
+            .catch(e => sm.utils.logResponseError("[State Manager] Clearing storage failed with error", e));
     };
-    sm.applyAll = function (state) {
+    sm.applyAll = async function (state) {
+        // Serialise applies: two overlapping applies (e.g. startup profile + a click) would fight over the same widgets
+        const previous = sm.applyAllPromise;
+        const run = (async () => {
+            if (previous) { try { await previous; } catch (e) { /* ignore */ } }
+            await sm.applyAllNow(state);
+        })();
+        sm.applyAllPromise = run.catch(e => sm.utils.logResponseError("[State Manager] Applying profile failed with error", e));
+        return sm.applyAllPromise;
+    };
+    sm.applyAllNow = async function (state) {
+        if (!state || typeof state !== 'object') return;
         const quickSettings = (state.quickSettings && typeof state.quickSettings === 'object') ? state.quickSettings : {};
-        sm.applyQuickParameters(quickSettings);
-        const savedComponentDefaults = sm.memoryStorage.savedDefaults[state.defaults];
-        let mergedComponentSettings = (state.componentSettings && typeof state.componentSettings === 'object') ? state.componentSettings : {};
+        await sm.applyQuickParameters(quickSettings);
+        const savedComponentDefaults = sm.memoryStorage.savedDefaults?.[state.defaults];
+        // Copy: the merged object must never leak back into the stored profile
+        const mergedComponentSettings = { ...((state.componentSettings && typeof state.componentSettings === 'object') ? state.componentSettings : {}) };
         for (const settingPath in savedComponentDefaults) {
             if (settingPath.indexOf(state.type) == -1) continue;
-            if (!mergedComponentSettings.hasOwnProperty(settingPath)) {
-                if (!sm.componentMap.hasOwnProperty(settingPath)) continue;
-                const value = savedComponentDefaults[settingPath];
-                const mappedComponents = sm.componentMap[settingPath].entries;
-                for (let i = 0; i < mappedComponents.length; i++) {
-                    if (!sm.utils.areLooselyEqualValue(value, sm.getMappedComponentEntryValue(mappedComponents[i]))) {
-                        mergedComponentSettings[mappedComponents.length == 1 ? settingPath : `${settingPath}/${i}`] = value;
-                    }
+            const resolvedPath = sm.resolveComponentPath(settingPath);
+            if (!sm.componentMap.hasOwnProperty(resolvedPath)) continue;
+            const value = savedComponentDefaults[settingPath];
+            const mappedComponents = sm.componentMap[resolvedPath].entries;
+            for (let i = 0; i < mappedComponents.length; i++) {
+                // Multi-entry components (ControlNet units) are stored as "<path>/<unit>": look for the key of THIS entry,
+                // otherwise the defaults would overwrite the values the profile saved for them.
+                const finalPath = mappedComponents.length == 1 ? settingPath : `${settingPath}/${i}`;
+                if (mergedComponentSettings.hasOwnProperty(finalPath)) continue;
+                if (!sm.utils.areLooselyEqualValue(value, sm.getMappedComponentEntryValue(mappedComponents[i]))) {
+                    mergedComponentSettings[finalPath] = value;
                 }
             }
         }
-        sm.applyComponentSettings(mergedComponentSettings);
+        const plainSettings = {};
+        const controlNetSettings = {};
+        for (const [componentPath, value] of Object.entries(mergedComponentSettings)) {
+            if (sm.getComponentEntryForPath(componentPath)?.controlnet) controlNetSettings[componentPath] = value;
+            else plainSettings[componentPath] = value;
+        }
+        sm.applyComponentSettings(plainSettings);
+        await sm.applyControlNetSettings(controlNetSettings);
     };
     sm.applyStartupConfigIfEnabled = function () {
         if (sm.hasAppliedStartupConfig) return;
@@ -2323,9 +2507,14 @@
     };
     sm.utils = {
         getCurrentGenerationTypeFromUI: () => {
-            if (uiCurrentTab.innerText == 'txt2img' || uiCurrentTab.innerText == 'img2img') return uiCurrentTab.innerText;
-            if (app.getElementById("tab_txt2img").style.display == 'block') return 'txt2img';
-            else if (app.getElementById("tab_img2img").style.display == 'block') return 'img2img';
+            const isShown = (el) => Boolean(el) && window.getComputedStyle(el).display != 'none' && el.getClientRects().length > 0;
+            let tabButton = null;
+            try { tabButton = (typeof get_uiCurrentTab == 'function') ? get_uiCurrentTab() : null; } catch (e) { tabButton = null; }
+            if (!tabButton) tabButton = app.querySelector('#tabs > .tab-nav button.selected, .tabs > .tab-nav > button.selected');
+            const tabName = `${tabButton?.innerText ?? ''}`.trim();
+            if (tabName == 'txt2img' || tabName == 'img2img') return tabName;
+            if (isShown(app.getElementById('tab_txt2img'))) return 'txt2img';
+            if (isShown(app.getElementById('tab_img2img'))) return 'img2img';
             return null;
         },
         areLooselyEqualValue: (...values) => {
