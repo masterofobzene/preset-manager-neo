@@ -2,10 +2,12 @@ import gradio as gr
 from fastapi import FastAPI, Body
 from pydantic import BaseModel
 
+import gzip
 import json
 import hashlib
 import sys
 import os
+import threading
 from os import path
 from typing import Annotated
 
@@ -52,16 +54,66 @@ script_base_dir = scripts.basedir();
 storage_file_path = path.join(script_base_dir, "history.txt")
 
 
+# Serialises every read/write of the history file (several browser tabs can hit the API at once)
+_storage_lock = threading.Lock()
+
+
+def _safe_storage_file_name(name) -> str:
+    # The file always lives inside the extension folder: strip any directory part, never allow an empty name
+    name = os.path.basename(str(name or "").strip().replace("\\", "/"))
+    return name if name not in ("", ".", "..") else "history.txt"
+
+
 def update_storage_file_path():
     global storage_file_path
 
     try:
-        storage_file_path = path.join(script_base_dir, shared.opts.statemanager_save_file_location)
+        file_name = _safe_storage_file_name(shared.opts.statemanager_save_file_location)
     except AttributeError:
-        storage_file_path = path.join(script_base_dir, "history.txt")
+        file_name = "history.txt"
 
-    with open(storage_file_path, 'a+') as f: # Just make sure it exists, create if not
-        pass
+    storage_file_path = path.join(script_base_dir, file_name)
+
+    with _storage_lock:
+        with open(storage_file_path, 'a+', encoding='utf-8'): # Just make sure it exists, create if not
+            pass
+
+
+def _read_storage_text():
+    """Returns the stored history as text, or None when empty. Also understands the legacy byte-array format."""
+    with _storage_lock:
+        if not path.exists(storage_file_path):
+            return None
+        with open(storage_file_path, 'r', encoding='utf-8') as f:
+            text = f.read()
+
+    if not text.strip():
+        return None
+
+    # Legacy format written by older versions: "[31,139,8,...]" (a gzip stream as a list of byte values)
+    stripped = text.strip()
+    if stripped.startswith('[') and stripped != '[]':
+        try:
+            raw = json.loads(stripped)
+            if isinstance(raw, list) and raw and all(isinstance(b, int) and 0 <= b < 256 for b in raw):
+                return gzip.decompress(bytes(raw)).decode('utf-8')
+        except Exception as e:
+            print(f"[StateManager] WARNING: Could not convert legacy history format: {e}")
+    if stripped == '[]':
+        return None
+
+    return text
+
+
+def _write_storage_text(contents: str):
+    """Atomic write: a crash/interruption in the middle can never leave a truncated history file behind."""
+    with _storage_lock:
+        tmp_path = storage_file_path + ".tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write(contents)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, storage_file_path)
 
 # https://stackoverflow.com/questions/22058048/hashing-a-file-in-python
 def sha256sum(filepath):
@@ -154,7 +206,7 @@ def state_manager_api(blocks: gr.Blocks, app: FastAPI):
 
     @app.get("/statemanager/version")
     async def version():
-        return {"version": "0.0.1"}
+        return {"version": "1.1.1"}
 
     @app.get("/statemanager/componentids")
     async def get_component_ids():
@@ -175,14 +227,18 @@ def state_manager_api(blocks: gr.Blocks, app: FastAPI):
     @app.get("/statemanager/uidefaults")
     async def get_ui_defaults():
         filepath = path.join(scripts.basedir(), "ui-config.json")
-        
-        with open(filepath, 'r', encoding='utf-8') as f:
-            contents = json.load(f)
-            
-            return {
-                "hash": sha256sum(filepath),
-                "contents": {k: v for (k, v) in contents.items() if k.endswith("/value")} # We don't need /visible, /min, /max, etc.
-            }
+
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                contents = json.load(f)
+        except FileNotFoundError:
+            # Fresh install: ui-config.json is only written once the UI has been closed/saved at least once
+            return {"hash": "no-ui-config", "contents": {}}
+
+        return {
+            "hash": sha256sum(filepath),
+            "contents": {k: v for (k, v) in contents.items() if k.endswith("/value")} # We don't need /visible, /min, /max, etc.
+        }
         
     @app.get("/statemanager/savelocation")
     async def get_save_location():
@@ -193,10 +249,7 @@ def state_manager_api(blocks: gr.Blocks, app: FastAPI):
     
     @app.get("/statemanager/filedata")
     async def get_file_data():
-        with open(storage_file_path, 'r', encoding='utf-8') as f:
-            text = f.read()
-    
-        return {"data": text if text.strip() else None}
+        return {"data": _read_storage_text()}
 
     @app.get("/statemanager/quicksettings")
     async def get_quick_settings():
@@ -218,9 +271,8 @@ def state_manager_api(blocks: gr.Blocks, app: FastAPI):
 
     @app.post("/statemanager/save")
     def save(saveData: ContentsDataModel):
-        with open(storage_file_path, 'w', encoding='utf-8') as f:
-            f.write(saveData.contents)
-    
+        _write_storage_text(saveData.contents)
+
         return {"success": True}
     
     @app.post("/statemanager/showmodal")
@@ -238,7 +290,7 @@ def state_manager_api(blocks: gr.Blocks, app: FastAPI):
     def export_legacy_data(data: ContentsDataModel):
         legacy_file_path = path.join(script_base_dir, "v1_data.json");
 
-        with open(legacy_file_path, 'w') as f:
+        with open(legacy_file_path, 'w', encoding='utf-8') as f:
             f.write(json.dumps(json.loads(data.contents), indent=4))
         
         return {"success": True, "path": legacy_file_path}
@@ -251,11 +303,8 @@ def on_ui_settings():
     try:
         options = {
             "statemanager_save_explanation": shared.OptionHTML("""
-    State Manager 1.0 used to save entries exclusively to the browser's indexed DB. This means each browser - and each browser
-    profile - has its own, unique history. Choosing 'File' will instead save the history to a file in this extension's root
-    folder, and can be shared across all browsers and profiles.
+    Profiles are saved to a file in this extension's root folder, so they are shared across all browsers and profiles.
     """),
-            "statemanager_save_location": shared.OptionInfo("Browser's Indexed DB", "Save Location", gr.Radio, {"choices": ["File", "Browser's Indexed DB"]}).needs_reload_ui(),
             "statemanager_save_file_location": shared.OptionInfo("history.txt", "File name", onchange=update_storage_file_path).info("When saving to file, the name of the file to use. Change this is you want to maintain multiple, independent histories. AFTER CHANGING THIS, REMEMBER TO APPLY SETTINGS BEFORE USING ANY OF THE TOOLS BELOW!").needs_reload_ui(),
         }
 
@@ -298,11 +347,6 @@ else:
     shared.options_templates.update(
         shared.options_section(
             settings_section, {
-                "statemanager_idb2file_overwrite": StateManagerOptionButton('Copy Indexed DB to File (overwrite)', None, "stateManager.syncStorage('idb2file', 'overwrite')", variant="primary"),
-                "statemanager_idb2file_merge": StateManagerOptionButton('Copy Indexed DB to File (merge)', None, "stateManager.syncStorage('idb2file', 'merge')", variant="primary"),
-                "statemanager_file2idb_overwrite": StateManagerOptionButton('Copy File to Indexed DB (overwrite)', None, "stateManager.syncStorage('file2idb', 'overwrite')", variant="primary"),
-                "statemanager_file2idb_merge": StateManagerOptionButton('Copy File to Indexed DB (merge)', None, "stateManager.syncStorage('file2idb', 'merge')", variant="primary"),
-                "statemanager_idb_clear": StateManagerOptionButton('Delete all data from Indexed DB', None, "stateManager.clearData('Browser\\'s Indexed DB')"),
                 "statemanager_file_clear": StateManagerOptionButton('Delete all data from File', None, "stateManager.clearData('File')"),
             }
         )
